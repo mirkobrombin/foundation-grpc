@@ -1,0 +1,135 @@
+package grpc
+
+import fetch
+import http2
+import octets
+import std.collections
+import std.text
+
+// Understands what the other side says. It never waits.
+struct ear {
+    assembler assembler
+    limit usize
+    events own collections.Queue<Event>
+    // Holds a status that came before all messages. Then there are none.
+    early Option<Status>
+    isOver bool
+}
+
+fn newEar(limit usize) ear {
+    ear {
+        assembler = newAssembler(limit, fetch.NewHeaders())
+        limit = limit
+        events = collections.NewQueue<Event>()
+        early = .None
+        isOver = false
+    }
+}
+
+methods ear {
+    fn takeEvents(&self) own collections.Queue<Event> {
+        replace self.events with collections.NewQueue<Event>()
+    }
+
+    fn end(&self, $status Status) void {
+        if self.isOver return
+        self.isOver = true
+        self.events.Enqueue(.End(status = status))
+    }
+
+    fn take(&self, $part http2.Part) void {
+        match part {
+            Head(head): self.begin(head)
+            Data(data): self.read(data)
+            End(trailers): self.finish(trailers)
+            Failed(error): self.end(statusOf(error))
+        }
+    }
+
+    // Takes the start of an answer.
+    fn begin(&self, head http2.Head) void {
+        const kind = head.Headers.At("content-type") else {
+            self.end(notGrpc(head.Status))
+            return
+        }
+        if head.Status != 200 || !isGrpc(kind) {
+            self.end(notGrpc(head.Status))
+            return
+        }
+        self.assembler = newAssembler(self.limit, head.Headers)
+        self.early = statusIn(head.Headers)
+        const metadata = metadataOf(head.Headers)
+        self.events.Enqueue(.Metadata(headers = metadata))
+    }
+
+    fn read(&self, data octets.Octets) void {
+        self.assembler.add(data)
+        while !self.isOver {
+            const read = self.assembler.next()
+            match read {
+                Err(status): self.end($status)
+                Ok(found): {
+                    const message = found else {
+                        return
+                    }
+                    self.events.Enqueue(.Message(data = message))
+                }
+            }
+        }
+    }
+
+    // Takes the end of an answer.
+    fn finish(&self, trailers fetch.Headers) void {
+        var status = Fail(Unknown(), "the server gave no status")
+        const early = replace self.early with .None
+        match early {
+            Some(known): {
+                status = known
+            }
+            None: {}
+        }
+        match statusIn(trailers) {
+            Some(known): {
+                status = known
+            }
+            None: {}
+        }
+        self.finishWith($status)
+    }
+
+    fn finishWith(&self, $status Status) void {
+        if status.IsFine() && self.assembler.isTorn() {
+            self.end(Fail(Internal(), "the last message is not whole"))
+            return
+        }
+        self.end($status)
+    }
+}
+
+fn notGrpc(status u64) Status {
+    Fail(codeOfAnswer(status), "the server does not speak gRPC here")
+}
+
+fn isGrpc(kind String) bool {
+    if kind == "application/grpc" return true
+    text.StartsWith(kind, "application/grpc+") ||
+        text.StartsWith(kind, "application/grpc;")
+}
+
+// Passes events on. Gives false when nobody wants them.
+task pass(
+    $events own collections.Queue<Event>,
+    $to Sender<Event>
+) bool {
+    var left = events
+    while !left.IsEmpty() {
+        const next = left.Dequeue() else {
+            break
+        }
+        const sent = to.send(next)
+        sent else {
+            return false
+        }
+    }
+    true
+}

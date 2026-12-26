@@ -1,0 +1,450 @@
+package grpc
+
+import crew
+import fetch
+import octets
+import std.format
+import std.time
+import vec
+
+test "times are written short and read back" {
+    expect(timeoutOf(5) == "5n")
+    expect(timeoutOf(99999999) == "99999999n")
+    // What does not fit is made longer and never shorter.
+    expect(timeoutOf(100000001) == "100001u")
+    expect(timeoutOf(3600000000000) == "3600000m")
+    expect(timeoutOf(8000000000000000000) == "2222223H")
+    expect(readTimeout("5n") == 5)
+    expect(readTimeout("20S") == 20000000000)
+    expect(readTimeout("2H") == 7200000000000)
+    expect(readTimeout("99999999H") == endless())
+    expect(readTimeout("H") == endless())
+    expect(readTimeout("1x") == endless())
+    expect(readTimeout("123456789n") == endless())
+}
+
+test "words of a status survive headers" {
+    const words = "50% of ☺\r\ndone"
+    const written = escaped(words)
+    expect(written == "50%25 of %E2%98%BA%0D%0Adone")
+    expect(unescaped(written) == words)
+    expect(unescaped("a%zzb%4") == "a%zzb%4")
+}
+
+test "bytes in the metadata need no padding" {
+    var headers = fetch.NewHeaders()
+    const data = octets.FromHex("ababab01") else {
+        panic("hex")
+    }
+    AddBinary(&headers, "x-bin", data)
+    const written = headers.At("x-bin") else {
+        panic("nothing written")
+    }
+    expect(written == "q6urAQ")
+    const read = BinaryAt(headers, "x-bin") else {
+        panic("nothing read")
+    }
+    expect(read.Equal(data))
+    headers.Set("x-bin", "q6urAQ==")
+    const padded = BinaryAt(headers, "x-bin") else {
+        panic("nothing read")
+    }
+    expect(padded.Equal(data) && BinaryAt(headers, "y-bin").IsNone())
+}
+
+fn sizesIn(&from assembler) String {
+    var out = ""
+    while true {
+        const read = from.next()
+        const found = read else status {
+            return out + Reason(status)
+        }
+        const message = found else {
+            return out
+        }
+        out += format.U64(u64.From(message.Len())) + " "
+    }
+    out
+}
+
+test "messages come together from any pieces" {
+    var data = framed(octets.New(), false)
+    data.Add(framed(octets.FromText("hello"), false))
+    var large = octets.New()
+    large.Resize(1000, 65)
+    data.Add(framed(large, false))
+    var assembler = newAssembler(1000, fetch.NewHeaders())
+    var out = ""
+    var at usize = 0
+    while at < data.Len() {
+        assembler.add(data.Part(at, at + 1))
+        out += sizesIn(&assembler)
+        at += 1
+    }
+    expect(out == "0 5 1000 " && !assembler.isTorn())
+    assembler.add(data)
+    expect(sizesIn(&assembler) == "0 5 1000 " && !assembler.isTorn())
+    assembler.add(data.Part(0, 7))
+    expect(sizesIn(&assembler) == "0 " && assembler.isTorn())
+}
+
+test "packed messages keep the limit" {
+    var headers = fetch.NewHeaders()
+    headers.Add("grpc-encoding", "gzip")
+    var large = octets.New()
+    large.Resize(5000, 65)
+    const data = framed(large, true)
+    expect(data.At(0) == 1 && data.Len() < 200)
+    var assembler = newAssembler(5000, headers)
+    assembler.add(data)
+    expect(sizesIn(&assembler) == "5000 ")
+    var small = newAssembler(4999, headers)
+    small.add(data)
+    const words = "RESOURCE_EXHAUSTED: a message has more than 4999 bytes"
+    expect(sizesIn(&small) == words)
+    var plain = newAssembler(5000, fetch.NewHeaders())
+    plain.add(data)
+    const unknown = "INTERNAL: a message is packed in an unknown way"
+    expect(sizesIn(&plain) == unknown)
+}
+
+// Joins the messages of a client with commas.
+task collect($events Receiver<Event>) Result<String, Status> {
+    var out = ""
+    while true {
+        const received = events.receive()
+        const event = received else {
+            break
+        }
+        match event {
+            Message(data): {
+                const words = data.Text() else {
+                    return .Err(Fail(InvalidArgument(), "no text"))
+                }
+                out += words + ","
+            }
+            End(status): {
+                if status.IsFine() return .Ok(out)
+                return .Err(status)
+            }
+            _: {}
+        }
+    }
+    .Err(Fail(Cancelled(), "nobody is there"))
+}
+
+// Sends each message back as it comes.
+task repeat($events Receiver<Event>, $from Answer) void {
+    var answer = from
+    var count u64 = 0
+    while true {
+        const received = events.receive()
+        const event = received else {
+            return
+        }
+        match event {
+            Message(data): {
+                count += 1
+                const sending = answer.Send(data)
+                const sent = $sending.wait()
+                sent else {
+                    return
+                }
+            }
+            End(found): {
+                var status = Fine()
+                status.Trailers.Add("x-count", format.U64(count))
+                if !found.IsFine() {
+                    status = found
+                }
+                const ending = answer.End(status)
+                const ended = $ending.wait()
+                ended else {
+                    return
+                }
+                return
+            }
+            _: {}
+        }
+    }
+}
+
+task reply($call Call) void {
+    const Call { Method Metadata Timeout Events Reading Answer } = call
+    var answer = Answer
+    if Method == "test.Echo/Repeat" {
+        const repeating = spawn repeat($Events, $answer)
+        $repeating.wait()
+        return
+    }
+    if Method == "test.Echo/Drop" return
+    if Method != "test.Echo/Join" {
+        const ending = answer.End(Fail(Unimplemented(), Method))
+        const ended = $ending.wait()
+        ended else {
+            return
+        }
+        return
+    }
+    const collecting = spawn collect($Events)
+    const collected = $collecting.wait()
+    match collected {
+        Ok(words): {
+            var metadata = fetch.NewHeaders()
+            metadata.Add("x-user", wordsOr(Metadata.At("x-user")))
+            const beginning = answer.Begin(metadata)
+            const begun = $beginning.wait()
+            begun else {
+                return
+            }
+            const replying = answer.Reply(octets.FromText(words))
+            const replied = $replying.wait()
+            replied else {
+                return
+            }
+        }
+        Err(status): {
+            const ending = answer.End(status)
+            const ended = $ending.wait()
+            ended else {
+                return
+            }
+        }
+    }
+}
+
+task answerAll($calls Receiver<Call>) void {
+    const keeper = crew.Keep()
+    const tasks = keeper.Tasks.clone()
+    while true {
+        const received = calls.receive()
+        const call = received else {
+            break
+        }
+        const sent = tasks.send(spawn reply($call))
+        sent else {
+            break
+        }
+    }
+    discard tasks
+    const ending = $keeper.Close()
+    $ending.wait()
+}
+
+struct place {
+    client own Client
+    running own Running
+    answering Task<void>
+
+    fn close($self) Task<void> {
+        const place { client running answering } = self
+        spawn closePlace($client, $running, $answering)
+    }
+}
+
+task closePlace(
+    $client own Client,
+    $running own Running,
+    $answering Task<void>
+) void {
+    const leaving = $client.Close()
+    $leaving.wait()
+    const closing = $running.Close()
+    $closing.wait()
+    $answering.wait()
+}
+
+fn openPlace(isPacked bool) own place {
+    var config = At("127.0.0.1", 0)
+    config.IsPacked = isPacked
+    config.Limit = 200000
+    const listened = Listen(config)
+    const server = listened else {
+        panic("cannot listen")
+    }
+    const Server { Port Calls Running } = server
+    var wanted = To("http://127.0.0.1:" + format.U64(Port))
+    wanted.IsPacked = isPacked
+    wanted.Limit = 200000
+    own place {
+        client = Open(wanted)
+        running = Running
+        answering = spawn answerAll($Calls)
+    }
+}
+
+fn wordsIn(outcome Result<Reply, Status>) String {
+    match outcome {
+        Ok(answer): {
+            const user = wordsOr(answer.Metadata.At("x-user"))
+            wordsOf(answer.Message) + user
+        }
+        Err(status): Reason(status)
+    }
+}
+
+test "a message is answered, or an error tells why not" {
+    const place = openPlace(false)
+    var request = New("test.Echo/Join")
+    request.Metadata.Add("x-user", "ada")
+    const data = octets.FromText("hello")
+    const asking = place.client.Handle.Ask($request, $data)
+    const asked = $asking.wait()
+    expect(wordsIn(asked) == "hello,ada")
+    const trying = place.client.Handle.Ask(New("test.No/Thing"), octets.New())
+    const tried = $trying.wait()
+    expect(wordsIn(tried) == "UNIMPLEMENTED: test.No/Thing")
+    const odd = octets.FromHex("ff") else {
+        panic("hex")
+    }
+    const failing = place.client.Handle.Ask(New("test.Echo/Join"), $odd)
+    const failed = $failing.wait()
+    expect(wordsIn(failed) == "INVALID_ARGUMENT: no text")
+    const dropping = place.client.Handle.Ask(
+        New("test.Echo/Drop"),
+        octets.New()
+    )
+    const dropped = $dropping.wait()
+    const words = "INTERNAL: the other side ended it: a fault there"
+    expect(wordsIn(dropped) == words)
+    var large = octets.New()
+    large.Resize(200001, 65)
+    const growing = place.client.Handle.Ask(New("test.Echo/Join"), $large)
+    const grown = $growing.wait()
+    const reason = "RESOURCE_EXHAUSTED: a message has more than 200000 bytes"
+    expect(wordsIn(grown) == reason)
+    const closing = $place.close()
+    $closing.wait()
+}
+
+// Sends messages one by one, each after the last one came back.
+task speak($handle Handle, count u64) String {
+    const Flow { Sends Events Working } = handle.Flow(New("test.Echo/Repeat"))
+    var next Option<Sender<octets.Octets>> = .Some(Sends)
+    var size usize = 1
+    var fine u64 = 0
+    while true {
+        const held = replace next with .None
+        match held {
+            Some(sends): {
+                var data = octets.New()
+                data.Resize(size, 66)
+                const sent = sends.send(data)
+                sent else {
+                    return "cannot send"
+                }
+                if fine + 1 < count {
+                    next = .Some(sends)
+                }
+            }
+            None: {}
+        }
+        var isMessage = false
+        while !isMessage {
+            const received = Events.receive()
+            const event = received else {
+                return "no end"
+            }
+            match event {
+                Metadata(headers): {}
+                Message(data): {
+                    if data.Len() == size {
+                        fine += 1
+                    }
+                    isMessage = true
+                }
+                End(status): {
+                    const seen = wordsOr(status.Trailers.At("x-count"))
+                    return Reason(status) + " " + format.U64(fine) + " " + seen
+                }
+            }
+        }
+        size += 977
+    }
+    ""
+}
+
+test "both sides speak in turn" {
+    const plain = openPlace(false)
+    const speaking = spawn speak(plain.client.Handle.Clone(), 100)
+    const spoken = $speaking.wait()
+    expect(spoken == "OK 100 100")
+    const closing = $plain.close()
+    $closing.wait()
+    const packed = openPlace(true)
+    const again = spawn speak(packed.client.Handle.Clone(), 100)
+    const heard = $again.wait()
+    expect(heard == "OK 100 100")
+    const ending = $packed.close()
+    $ending.wait()
+}
+
+// Waits for a server that has nothing to say.
+task waitFor($handle Handle) String {
+    var request = New("test.Echo/Repeat")
+    request.Timeout = .Some(time.Milliseconds(100))
+    const Flow { Sends Events Working } = handle.Flow($request)
+    while true {
+        const received = Events.receive()
+        const event = received else {
+            break
+        }
+        match event {
+            End(status): {
+                return NameOf(status.Code)
+            }
+            _: {}
+        }
+    }
+    discard Sends
+    "no end"
+}
+
+test "a call does not take longer than the client wants" {
+    const place = openPlace(false)
+    const start = now()
+    const waiting = spawn waitFor(place.client.Handle.Clone())
+    const waited = $waiting.wait()
+    const gone = now() - start
+    expect(waited == "DEADLINE_EXCEEDED")
+    expect(gone >= 100000000 && gone < 3000000000)
+    const closing = $place.close()
+    $closing.wait()
+}
+
+task askMany($handle Handle, count u64) u64 {
+    var fine u64 = 0
+    var at u64 = 0
+    while at < count {
+        const words = "m" + format.U64(at)
+        const asking = handle.Ask(
+            New("test.Echo/Join"),
+            octets.FromText(words)
+        )
+        const asked = $asking.wait()
+        if wordsIn(asked) == words + "," {
+            fine += 1
+        }
+        at += 1
+    }
+    fine
+}
+
+test "many tasks call at the same time" {
+    const place = openPlace(false)
+    var tasks = vec.New<Task<u64>>()
+    while tasks.Len() < 150 {
+        tasks.Push(spawn askMany(place.client.Handle.Clone(), 5))
+    }
+    var fine u64 = 0
+    while !tasks.IsEmpty() {
+        const next = tasks.Pop() else {
+            break
+        }
+        const count = $next.wait()
+        fine += count
+    }
+    expect(fine == 750)
+    const closing = $place.close()
+    $closing.wait()
+}

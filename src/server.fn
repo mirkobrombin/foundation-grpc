@@ -1,0 +1,375 @@
+package grpc
+
+import crew
+import fetch
+import http2
+import octets
+import std.concurrent
+import std.text
+import std.time
+
+// Tells how a server behaves.
+@concurrent.Transferable()
+struct ServerConfig {
+    // Holds where the server listens, whether with TLS, and what it bounds.
+    Http http2.Config
+    // Counts the bytes that a message from a client may have.
+    Limit usize
+    // Tells whether messages are packed with gzip for clients that know it.
+    IsPacked bool
+
+    // Returns the same settings again.
+    fn Copy(self) ServerConfig {
+        ServerConfig {
+            Http = self.Http.Copy()
+            Limit = self.Limit
+            IsPacked = self.IsPacked
+        }
+    }
+}
+
+// Returns the usual settings of a server: messages of up to 4 MiB that are not
+// packed. The host is `0.0.0.0` for all addresses of this machine.
+fn At(host String, port u64) ServerConfig {
+    ServerConfig {
+        Http = http2.At(host, port)
+        Limit = 4194304
+        IsPacked = false
+    }
+}
+
+// A server that takes calls from any number of clients at once.
+struct Server {
+    // Holds the port that it listens on, which is of use when the system has
+    // chosen it.
+    Port u64
+    // Gives the calls, from all clients. Start a task for each of them, so
+    // that a slow one does not hold up the others.
+    Calls Receiver<Call>
+    // Holds the tasks of the server. Keep it as long as the server shall run.
+    Running own Running
+}
+
+// The tasks of a server.
+@concurrent.Transferable()
+struct Running {
+    inner own http2.Running
+    taking Task<void>
+
+    // Stops to listen, tells the clients to ask elsewhere, and waits until all
+    // calls have ended. Go on to take `Calls` meanwhile, or drop them so that
+    // those fail that nobody has taken.
+    fn Close($self) Task<void> {
+        const Running { inner taking } = self
+        spawn close($inner, $taking)
+    }
+}
+
+task close($inner own http2.Running, $taking Task<void>) void {
+    const closing = $inner.Close()
+    $closing.wait()
+    $taking.wait()
+}
+
+// A call that a client makes.
+@concurrent.Transferable()
+struct Call {
+    // Holds the service and its method, such as `helloworld.Greeter/SayHello`.
+    // Answer those that the server does not have with `Unimplemented`.
+    Method String
+    // Holds what else the client has said.
+    Metadata fetch.Headers
+    // Holds how long the client will wait, or nothing when it waits for as long
+    // as it takes.
+    Timeout Option<time.Duration>
+    // Gives the messages of the client. Its end comes when there are no more,
+    // or tells why the call is over.
+    Events Receiver<Event>
+    // Holds the task that brings the messages. Keep it as long as `Events`.
+    Reading Task<void>
+    // Sends the answer.
+    Answer Answer
+}
+
+// The way back to a client. Wait for each step before the next one. When it is
+// dropped before the end, the client is told that something went wrong here.
+@concurrent.Transferable()
+struct Answer {
+    inner http2.Answer
+    kind String
+    isPacked bool
+    isBegun bool
+
+    // Sends metadata before the first message. Without it, the first message
+    // comes with none.
+    fn Begin(
+        &self,
+        metadata fetch.Headers
+    ) Task<Result<void, Status>> {
+        self.isBegun = true
+        const head = self.head(metadata)
+        spawn say(self.inner.Clone(), .Some(head), .None, .None)
+    }
+
+    // Sends a message. The task ends when the client has room for it.
+    fn Send(&self, message octets.Octets) Task<Result<void, Status>> {
+        const head = self.headOnce()
+        const data = framed(message, self.isPacked)
+        spawn say(self.inner.Clone(), $head, .Some(data), .None)
+    }
+
+    // Ends the call.
+    fn End(&self, status Status) Task<Result<void, Status>> {
+        const head = self.headOnce()
+        const last = trailersFor(status)
+        spawn say(self.inner.Clone(), $head, .None, .Some(last))
+    }
+
+    // Sends the only message and ends the call well.
+    fn Reply(&self, message octets.Octets) Task<Result<void, Status>> {
+        const head = self.headOnce()
+        const data = framed(message, self.isPacked)
+        const last = trailersFor(Fine())
+        spawn say(self.inner.Clone(), $head, .Some(data), .Some(last))
+    }
+
+    // Returns what comes before the first message, when nothing has come.
+    fn headOnce(&self) Option<fetch.Headers> {
+        if self.isBegun return .None
+        self.isBegun = true
+        .Some(self.head(fetch.NewHeaders()))
+    }
+
+    fn head(self, metadata fetch.Headers) fetch.Headers {
+        var out = fetch.NewHeaders()
+        out.Add("content-type", self.kind)
+        out.Add("grpc-accept-encoding", "gzip")
+        if self.isPacked {
+            out.Add("grpc-encoding", "gzip")
+        }
+        metadata.Each(fn(name String, value String) void capture(&out) {
+            out.Add(name, value)
+        })
+        out
+    }
+}
+
+// Sends some parts of an answer, one after another.
+task say(
+    $to http2.Answer,
+    $head Option<fetch.Headers>,
+    $data Option<octets.Octets>,
+    $last Option<fetch.Headers>
+) Result<void, Status> {
+    match head {
+        Some(headers): {
+            const beginning = to.Head(200, headers)
+            const begun = $beginning.wait()
+            begun else reason {
+                return .Err(statusOf(reason))
+            }
+        }
+        None: {}
+    }
+    match data {
+        Some(message): {
+            const sending = to.Data($message)
+            const sent = $sending.wait()
+            sent else reason {
+                return .Err(statusOf(reason))
+            }
+        }
+        None: {}
+    }
+    match last {
+        Some(trailers): {
+            const ending = to.EndWith(trailers)
+            const ended = $ending.wait()
+            ended else reason {
+                return .Err(statusOf(reason))
+            }
+        }
+        None: {}
+    }
+    .Ok
+}
+
+// Starts a server.
+fn Listen(config ServerConfig) Result<Server, http2.Error> {
+    const listened = http2.Listen(config.Http)
+    const server = listened else reason {
+        return .Err(reason)
+    }
+    const http2.Server { Port Calls as calls Running as inner } = server
+    const Channel { sender receiver } = channel<Call>(64)
+    const running = own Running {
+        inner = inner
+        taking = spawn takeAll(config.Copy(), $calls, $sender)
+    }
+    .Ok(Server { Port = Port Calls = receiver Running = running })
+}
+
+// Makes calls of all requests that are such.
+task takeAll(
+    $config ServerConfig,
+    $requests Receiver<http2.Call>,
+    $calls Sender<Call>
+) void {
+    const keeper = crew.Keep()
+    const tasks = keeper.Tasks.clone()
+    while true {
+        const received = requests.receive()
+        const request = received else {
+            break
+        }
+        const kind = request.Headers.At("content-type") else {
+            // The keeper is there as long as this task.
+            discard tasks.send(spawn refuse($request))
+            continue
+        }
+        if request.Method != "POST" || !isGrpc(kind) {
+            // The same as above.
+            discard tasks.send(spawn refuse($request))
+            continue
+        }
+        // When the server is about to end, the client is told by this.
+        discard calls.send(callOf(config, $request, kind))
+    }
+    discard tasks
+    const ending = $keeper.Close()
+    $ending.wait()
+}
+
+// Tells a client that this is only for gRPC.
+task refuse($request http2.Call) void {
+    const answering = request.Answer.Send(
+        415,
+        fetch.NewHeaders(),
+        octets.FromText("this server speaks gRPC\n")
+    )
+    const answered = $answering.wait()
+    // The client may be gone.
+    discard answered
+}
+
+fn callOf(
+    config ServerConfig,
+    $request http2.Call,
+    kind String
+) Call {
+    const http2.Call {
+        Method as verb
+        Path
+        Host
+        Headers
+        Parts
+        Reading
+        Answer as inner
+    } = request
+    const Channel { sender as events receiver as Events } = channel<Event>(1)
+    const limit = timeoutIn(Headers)
+    const takes = wordsOr(Headers.At("grpc-accept-encoding"))
+    const answer = Answer {
+        inner = inner
+        kind = text.Copy(kind)
+        isPacked = config.IsPacked && holdsWord(takes, "gzip")
+        isBegun = false
+    }
+    var ear = newEar(config.Limit)
+    ear.assembler = newAssembler(config.Limit, Headers)
+    Call {
+        Method = methodOf(Path)
+        Metadata = metadataOf(Headers)
+        Timeout = durationOf(limit)
+        Events = Events
+        Reading = spawn listen($ear, limit, $Parts, $Reading, $events)
+        Answer = answer
+    }
+}
+
+fn wordsOr(found Option<String>) String {
+    match found {
+        Some(words): text.Copy(words)
+        None: ""
+    }
+}
+
+// Tells whether a word is among others with commas between them.
+fn holdsWord(list String, word String) bool {
+    const data = octets.FromText("," + list + ",")
+    var plain = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        if data.At(at) != 32 {
+            plain.Push(data.At(at))
+        }
+        at += 1
+    }
+    plain.FindPart(octets.FromText("," + word + ","), 0).IsSome()
+}
+
+// Returns a path without the slash at its start.
+fn methodOf(path String) String {
+    const data = octets.FromText(path)
+    if data.IsEmpty() || data.At(0) != 47 return text.Copy(path)
+    wordsOf(data.Part(1, data.Len()))
+}
+
+fn timeoutIn(headers fetch.Headers) u64 {
+    const words = headers.At("grpc-timeout") else {
+        return endless()
+    }
+    readTimeout(words)
+}
+
+fn durationOf(limit u64) Option<time.Duration> {
+    if limit >= endless() return .None
+    .Some(time.Nanoseconds(limit))
+}
+
+// Brings the messages of a client until there are no more, or until the time
+// that it wants to wait is over.
+task listen(
+    $from ear,
+    limit u64,
+    $parts Receiver<http2.Part>,
+    $reading Task<void>,
+    $events Sender<Event>
+) void {
+    var ear = from
+    const start = now()
+    while !ear.isOver {
+        const gone = now() - start
+        var patience u64 = 0
+        if gone < limit {
+            patience = limit - gone
+        }
+        select {
+            const part = parts.receive(): ear.hear($part)
+            timeout patience: {
+                ear.end(Fail(DeadlineExceeded(), "this took too long"))
+            }
+            else error: {
+                ear.end(Fail(Cancelled(), "the call is over"))
+            }
+        }
+        const passing = spawn pass(ear.takeEvents(), events.clone())
+        const isWanted = $passing.wait()
+        if !isWanted {
+            break
+        }
+    }
+    discard reading
+}
+
+methods ear {
+    // Takes what a client says, whose end is no status.
+    fn hear(&self, $part http2.Part) void {
+        match part {
+            Head(head): {}
+            Data(data): self.read(data)
+            End(trailers): self.finishWith(Fine())
+            Failed(error): self.end(statusOf(error))
+        }
+    }
+}

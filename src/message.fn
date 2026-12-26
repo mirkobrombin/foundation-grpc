@@ -1,0 +1,216 @@
+package grpc
+
+import fetch
+import flate
+import octets
+import std.format
+import std.parse
+import std.text
+
+// What comes from the other side of a call.
+enum Event {
+    // Holds the metadata. It comes first, but only for a client, for a server
+    // has it already.
+    Metadata(headers fetch.Headers)
+    // Holds a message, in the form that the service uses. Most use Protocol
+    // Buffers.
+    Message(data octets.Octets)
+    // Tells how the call has ended. This is the last event. On a server it
+    // tells that the client has sent all, or that the call is over.
+    End(status Status)
+}
+
+// Writes a message with its size before it.
+fn framed(message octets.Octets, isPacked bool) octets.Octets {
+    var out = octets.New()
+    // A few bytes do not get smaller.
+    if isPacked && message.Len() >= 256 {
+        const level = flate.BestSpeed()
+        const packed = flate.Compress(.Gzip, level, message.Bytes())
+        match packed {
+            Ok(small): {
+                const data = octets.FromBytes(small)
+                out.Push(1)
+                out.PushBig(u64.From(data.Len()), 4)
+                out.Add(data)
+                return out
+            }
+            Err(reason): {}
+        }
+    }
+    out.Push(0)
+    out.PushBig(u64.From(message.Len()), 4)
+    out.Add(message)
+    out
+}
+
+// Puts messages together from the pieces that come.
+struct assembler {
+    held octets.Octets
+    at usize
+    limit usize
+    isPacked bool
+}
+
+fn newAssembler(limit usize, headers fetch.Headers) assembler {
+    const kind = headers.At("grpc-encoding")
+    assembler {
+        held = octets.New()
+        at = 0
+        limit = limit
+        isPacked = isWord(kind, "gzip")
+    }
+}
+
+fn isWord(found Option<String>, word String) bool {
+    match found {
+        Some(words): text.Equal(words, word)
+        None: false
+    }
+}
+
+methods assembler {
+    fn add(&self, data octets.Octets) void {
+        if self.at > 0 {
+            self.held = self.held.Part(self.at, self.held.Len())
+            self.at = 0
+        }
+        self.held.Add(data)
+    }
+
+    // Tells that a message has begun and not ended.
+    fn isTorn(self) bool {
+        self.at < self.held.Len()
+    }
+
+    // Returns the next message, or nothing when more has to come before.
+    fn next(&self) Result<Option<octets.Octets>, Status> {
+        const left = self.held.Len() - self.at
+        if left < 5 return .Ok(.None)
+        const flag = self.held.At(self.at)
+        const size = usize.From(self.held.Big(self.at + 1, 4))
+        if flag > 1 return .Err(Fail(Internal(), "a message is damaged"))
+        if size > self.limit return .Err(tooLarge(self.limit))
+        if left - 5 < size return .Ok(.None)
+        const start = self.at + 5
+        const data = self.held.Part(start, start + size)
+        self.at = start + size
+        if flag == 0 return .Ok(.Some(data))
+        self.unpack(data)
+    }
+
+    fn unpack(
+        self,
+        data octets.Octets
+    ) Result<Option<octets.Octets>, Status> {
+        if !self.isPacked {
+            const words = "a message is packed in an unknown way"
+            return .Err(Fail(Internal(), words))
+        }
+        const most = u64.From(self.limit)
+        const unpacked = flate.Decompress(.Gzip, data.Bytes(), most)
+        match unpacked {
+            Ok(large): .Ok(.Some(octets.FromBytes(large)))
+            Err(reason): {
+                match reason {
+                    TooLarge: .Err(tooLarge(self.limit))
+                    _: .Err(Fail(Internal(), "a message is not packed well"))
+                }
+            }
+        }
+    }
+}
+
+fn tooLarge(limit usize) Status {
+    const most = format.U64(u64.From(limit))
+    Fail(ResourceExhausted(), "a message has more than " + most + " bytes")
+}
+
+// Tells whether a header is for gRPC itself and not for the metadata.
+fn isReserved(name String) bool {
+    if text.StartsWith(name, "grpc-") return true
+    if name == "te" || name == "content-type" return true
+    name == "content-length" || name == "user-agent"
+}
+
+// Returns the headers that a user has asked for, without those of gRPC.
+fn metadataOf(headers fetch.Headers) fetch.Headers {
+    var out = fetch.NewHeaders()
+    headers.Each(fn(name String, value String) void capture(&out) {
+        if !isReserved(name) {
+            out.Add(name, value)
+        }
+    })
+    out
+}
+
+// Reads the status from headers, if it is there.
+fn statusIn(headers fetch.Headers) Option<Status> {
+    const words = headers.At("grpc-status") else {
+        return .None
+    }
+    const code = parse.U64(words) else {
+        return .Some(Fail(Unknown(), "the status is not a number"))
+    }
+    var out = Fail(code, "")
+    const message = headers.At("grpc-message") else {
+        out.Trailers = metadataOf(headers)
+        return .Some(out)
+    }
+    out.Message = unescaped(message)
+    out.Trailers = metadataOf(headers)
+    .Some(out)
+}
+
+// Writes the status into headers.
+fn trailersFor(status Status) fetch.Headers {
+    var out = fetch.NewHeaders()
+    out.Add("grpc-status", format.U64(status.Code))
+    if status.Message != "" {
+        out.Add("grpc-message", escaped(status.Message))
+    }
+    status.Trailers.Each(fn(name String, value String) void capture(&out) {
+        out.Add(name, value)
+    })
+    out
+}
+
+// Writes a time as gRPC wants it: up to eight digits and a unit.
+fn timeoutOf(nanoseconds u64) String {
+    const units = octets.FromText("numSMH")
+    var value = nanoseconds
+    var unit usize = 0
+    while value > 99999999 && unit < 5 {
+        const step u64 = 1000 if unit < 3 else 60
+        // What is cut away must not make the time shorter.
+        value = (value + step - 1) / step
+        unit += 1
+    }
+    if value > 99999999 {
+        value = 99999999
+    }
+    format.U64(value) + wordsOf(units.Part(unit, unit + 1))
+}
+
+// Reads such a time as nanoseconds. A wrong one has no end.
+fn readTimeout(words String) u64 {
+    const data = octets.FromText(words)
+    if data.Len() < 2 || data.Len() > 9 return endless()
+    const digits = data.Part(0, data.Len() - 1)
+    const value = parse.U64(wordsOf(digits)) else {
+        return endless()
+    }
+    const size = unitOf(data.At(data.Len() - 1))
+    if size == 0 || value > endless() / size return endless()
+    value * size
+}
+
+fn unitOf(code u64) u64 {
+    if code == 110 return 1
+    if code == 117 return 1000
+    if code == 109 return 1000000
+    if code == 83 return 1000000000
+    if code == 77 return 60000000000
+    if code == 72 return 3600000000000
+    0
+}

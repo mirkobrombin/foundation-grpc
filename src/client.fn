@@ -1,0 +1,337 @@
+package grpc
+
+import fetch
+import http2
+import octets
+import std.concurrent
+import std.format
+import std.text
+import std.time
+
+// Tells how a client reaches a server.
+@concurrent.Transferable()
+struct Config {
+    // Holds the address of the server, such as `https://example.com` or
+    // `http://localhost:50051`.
+    Address String
+    // Holds how to connect.
+    Fetch fetch.Config
+    // Counts the bytes that a message from the server may have.
+    Limit usize
+    // Tells whether messages are packed with gzip, which is only of use for
+    // those that repeat themselves. Servers must know gzip then.
+    IsPacked bool
+
+    // Returns the same settings again.
+    fn Copy(self) Config {
+        Config {
+            Address = text.Copy(self.Address)
+            Fetch = self.Fetch.Copy()
+            Limit = self.Limit
+            IsPacked = self.IsPacked
+        }
+    }
+}
+
+// Returns the usual settings for a server: messages of up to 4 MiB that are
+// not packed.
+fn To(address String) Config {
+    Config {
+        Address = text.Copy(address)
+        Fetch = fetch.Usual()
+        Limit = 4194304
+        IsPacked = false
+    }
+}
+
+// What is said before the messages of a call.
+@concurrent.Transferable()
+struct Request {
+    // Holds the service and its method, such as `helloworld.Greeter/SayHello`.
+    Method String
+    // Holds what else the server shall know, such as `authorization`. Names
+    // must have small letters, and end with `-bin` when their values are bytes,
+    // for which there is `AddBinary`.
+    Metadata fetch.Headers
+    // Holds how long the call may take in all, or nothing when the client
+    // waits for as long as it takes. The server hears of it too.
+    Timeout Option<time.Duration>
+}
+
+// Makes a request for a method. It waits for as long as it takes.
+fn New(method String) Request {
+    Request {
+        Method = text.Copy(method)
+        Metadata = fetch.NewHeaders()
+        Timeout = .None
+    }
+}
+
+// The answer to a call with one message on each side.
+@concurrent.Transferable()
+struct Reply {
+    // Holds the message, in the form that the service uses.
+    Message octets.Octets
+    // Holds what the server has said before it.
+    Metadata fetch.Headers
+    // Holds what the server has said after it.
+    Trailers fetch.Headers
+}
+
+// A call whose messages come and go one by one.
+@concurrent.Transferable()
+struct Flow {
+    // Takes the messages. Dropping it says that there are no more, and the
+    // server may still answer.
+    Sends Sender<octets.Octets>
+    // Gives what the server says.
+    Events Receiver<Event>
+    // Holds the task that does the work. Keep it as long as the others.
+    // Dropping all of them ends the call.
+    Working Task<void>
+}
+
+// Calls methods, any number at the same time. Give each task a clone of it.
+@concurrent.Transferable()
+struct Handle {
+    config Config
+    inner http2.Handle
+
+    // Returns another handle to the same client.
+    fn Clone(self) Handle {
+        Handle { config = self.config.Copy() inner = self.inner.Clone() }
+    }
+
+    // Sends a message and waits for the answer to it.
+    fn Ask(
+        self,
+        $request Request,
+        $message octets.Octets
+    ) Task<Result<Reply, Status>> {
+        const limit = nanosecondsOf(request.Timeout)
+        const body = framed(message, self.config.IsPacked)
+        const wanted = self.requestFor(request, .Whole(data = body))
+        spawn ask(self.Clone(), $wanted, limit)
+    }
+
+    // Starts a call whose messages come and go one by one.
+    fn Flow(self, $request Request) Flow {
+        const limit = nanosecondsOf(request.Timeout)
+        const Channel { sender as Sends receiver as sends } =
+            channel<octets.Octets>(1)
+        const Channel { sender as events receiver as Events } =
+            channel<Event>(1)
+        const Channel { sender as feeds receiver as feed } =
+            channel<fetch.Feed>(1)
+        const source = fetch.Source { Feed = feed Size = .None }
+        const wanted = self.requestFor(request, .Pieces(source = source))
+        Flow {
+            Sends = Sends
+            Events = Events
+            Working = spawn flow(
+                self.Clone(),
+                $wanted,
+                limit,
+                $sends,
+                $feeds,
+                $events
+            )
+        }
+    }
+
+    fn requestFor(self, request Request, $body fetch.Body) fetch.Request {
+        const address = trimmed(self.config.Address) + "/" + request.Method
+        var out = fetch.New("POST", address)
+        out.Headers = request.Metadata.Copy()
+        out.Headers.Set("content-type", "application/grpc")
+        out.Headers.Set("te", "trailers")
+        out.Headers.Set("grpc-accept-encoding", "gzip")
+        if out.Headers.At("user-agent").IsNone() {
+            out.Headers.Set("user-agent", "foundation-grpc")
+        }
+        if self.config.IsPacked {
+            out.Headers.Set("grpc-encoding", "gzip")
+        }
+        const limit = nanosecondsOf(request.Timeout)
+        if limit < endless() {
+            out.Headers.Set("grpc-timeout", timeoutOf(limit))
+        }
+        out.Body = body
+        out
+    }
+}
+
+// Drops a slash at the end.
+fn trimmed(address String) String {
+    if !text.EndsWith(address, "/") return text.Copy(address)
+    const data = octets.FromText(address)
+    wordsOf(data.Part(0, data.Len() - 1))
+}
+
+// Counts nanoseconds that nobody will see the end of.
+fn endless() u64 {
+    9000000000000000000
+}
+
+fn nanosecondsOf(given Option<time.Duration>) u64 {
+    const limit = given else {
+        return endless()
+    }
+    if limit.Nanoseconds() < 1 return 1
+    octets.Unsigned(limit.Nanoseconds())
+}
+
+fn now() u64 {
+    time.MonotonicNow().Nanoseconds()
+}
+
+// Calls methods of one server over one connection.
+struct Client {
+    // Calls methods.
+    Handle Handle
+    inner own http2.Client
+
+    // Closes the connection. It waits until all clones of the handle are gone
+    // and all calls have ended.
+    fn Close($self) Task<void> {
+        const Client { Handle inner } = self
+        discard Handle
+        inner.Close()
+    }
+}
+
+// Makes a client. It connects when there is something to ask.
+fn Open(config Config) own Client {
+    const inner = http2.Open(config.Fetch)
+    const handle = Handle {
+        config = config.Copy()
+        inner = inner.Handle.Clone()
+    }
+    own Client { Handle = handle inner = inner }
+}
+
+// Sends the messages of a call as they come.
+task pack(
+    $sends Receiver<octets.Octets>,
+    $feeds Sender<fetch.Feed>,
+    $stops Receiver<bool>,
+    isPacked bool
+) void {
+    while true {
+        var next Option<octets.Octets> = .None
+        select {
+            const message = sends.receive(): {
+                next = .Some(message)
+            }
+            const stop = stops.receive(): {}
+            else error: {}
+        }
+        const message = next else {
+            // When the call is over, nobody hears this.
+            discard feeds.send(.End)
+            return
+        }
+        const sent = feeds.send(.Data(data = framed(message, isPacked)))
+        sent else {
+            return
+        }
+    }
+}
+
+task flow(
+    $handle Handle,
+    $request fetch.Request,
+    limit u64,
+    $sends Receiver<octets.Octets>,
+    $feeds Sender<fetch.Feed>,
+    $events Sender<Event>
+) void {
+    const Channel { sender as going receiver as stops } = channel<bool>(1)
+    const isPacked = handle.config.IsPacked
+    const packing = spawn pack($sends, $feeds, $stops, isPacked)
+    const working = spawn work($handle, $request, limit, $events)
+    $working.wait()
+    discard going
+    $packing.wait()
+}
+
+// Makes a call and passes on what the server says.
+task work(
+    $handle Handle,
+    $request fetch.Request,
+    limit u64,
+    $events Sender<Event>
+) void {
+    const start = now()
+    const http2.Flow { Parts Sending } = handle.inner.Flow($request)
+    var ear = newEar(handle.config.Limit)
+    while !ear.isOver {
+        const gone = now() - start
+        var patience u64 = 0
+        if gone < limit {
+            patience = limit - gone
+        }
+        select {
+            const part = Parts.receive(): ear.take($part)
+            timeout patience: {
+                ear.end(Fail(DeadlineExceeded(), "this took too long"))
+            }
+            else error: {
+                ear.end(Fail(Cancelled(), "the call is over"))
+            }
+        }
+        const passing = spawn pass(ear.takeEvents(), events.clone())
+        const isWanted = $passing.wait()
+        if !isWanted {
+            // Nobody wants the rest, so the server is told to stop.
+            break
+        }
+    }
+    discard Sending
+}
+
+// Waits for an answer with one message.
+task ask(
+    $handle Handle,
+    $request fetch.Request,
+    limit u64
+) Result<Reply, Status> {
+    const Channel { sender receiver } = channel<Event>(4)
+    const working = spawn work($handle, $request, limit, $sender)
+    var metadata = fetch.NewHeaders()
+    var found Option<octets.Octets> = .None
+    var count u64 = 0
+    var last = Fail(Cancelled(), "the call is over")
+    while true {
+        const received = receiver.receive()
+        const event = received else {
+            break
+        }
+        match event {
+            Metadata(headers): {
+                metadata = headers
+            }
+            Message(data): {
+                count += 1
+                found = .Some(data)
+            }
+            End(status): {
+                last = status
+            }
+        }
+    }
+    $working.wait()
+    if !last.IsFine() return .Err(last)
+    const message = found else {
+        return .Err(Fail(Internal(), "the server sent no message"))
+    }
+    if count > 1 {
+        const words = "the server sent " + format.U64(count) + " messages"
+        return .Err(Fail(Internal(), words))
+    }
+    .Ok(Reply {
+        Message = message
+        Metadata = metadata
+        Trailers = last.Trailers.Copy()
+    })
+}

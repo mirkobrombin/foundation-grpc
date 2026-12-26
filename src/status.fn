@@ -1,0 +1,293 @@
+package grpc
+
+import fetch
+import http2
+import octets
+import std.bytes
+import std.concurrent
+import std.format
+import std.text
+
+// Tells how a call has ended.
+@concurrent.Transferable()
+struct Status {
+    // Holds one of the numbers of gRPC, such as that of `NotFound`. It is 0
+    // when all went well.
+    Code u64
+    // Says in words what went wrong.
+    Message String
+    // Holds the lines after the last message. Servers put there what programs
+    // need to know about an error.
+    Trailers fetch.Headers
+
+    // Tells whether all went well.
+    fn IsFine(self) bool {
+        self.Code == 0
+    }
+
+    // Returns the same status again.
+    fn Copy(self) Status {
+        Status {
+            Code = self.Code
+            Message = text.Copy(self.Message)
+            Trailers = self.Trailers.Copy()
+        }
+    }
+}
+
+// Returns a status in words.
+fn Reason(status Status) String {
+    const name = NameOf(status.Code)
+    if status.Message == "" return name
+    name + ": " + status.Message
+}
+
+// Makes the status of a call that went well.
+fn Fine() Status {
+    Fail(0, "")
+}
+
+// Makes a status with a code, such as that of `NotFound`, and words for people.
+fn Fail(code u64, message String) Status {
+    Status {
+        Code = code
+        Message = text.Copy(message)
+        Trailers = fetch.NewHeaders()
+    }
+}
+
+// Returns the code of calls that somebody has ended before they were done.
+fn Cancelled() u64 {
+    1
+}
+
+// Returns the code of errors that nobody knows more about.
+fn Unknown() u64 {
+    2
+}
+
+// Returns the code of requests that are wrong whatever the state of the server
+// is.
+fn InvalidArgument() u64 {
+    3
+}
+
+// Returns the code of calls that took longer than the client wanted to wait.
+fn DeadlineExceeded() u64 {
+    4
+}
+
+// Returns the code of requests for something that is not there.
+fn NotFound() u64 {
+    5
+}
+
+// Returns the code of requests to make something that is there already.
+fn AlreadyExists() u64 {
+    6
+}
+
+// Returns the code of requests that this client may not make.
+fn PermissionDenied() u64 {
+    7
+}
+
+// Returns the code of requests for more than there is, or than is allowed.
+fn ResourceExhausted() u64 {
+    8
+}
+
+// Returns the code of requests that do not fit the state of the server. Asking
+// again makes no sense until somebody has changed it.
+fn FailedPrecondition() u64 {
+    9
+}
+
+// Returns the code of requests that were in the way of others.
+fn Aborted() u64 {
+    10
+}
+
+// Returns the code of requests for something past the end.
+fn OutOfRange() u64 {
+    11
+}
+
+// Returns the code of methods that the server does not have.
+fn Unimplemented() u64 {
+    12
+}
+
+// Returns the code of faults in the server or in what it said.
+fn Internal() u64 {
+    13
+}
+
+// Returns the code of servers that cannot be reached now. It makes sense to ask
+// again after a while.
+fn Unavailable() u64 {
+    14
+}
+
+// Returns the code of data that is lost for good.
+fn DataLoss() u64 {
+    15
+}
+
+// Returns the code of requests that do not tell well who has sent them.
+fn Unauthenticated() u64 {
+    16
+}
+
+// Returns the name of a code, such as `NOT_FOUND`.
+fn NameOf(code u64) String {
+    const names = [
+        "OK",
+        "CANCELLED",
+        "UNKNOWN",
+        "INVALID_ARGUMENT",
+        "DEADLINE_EXCEEDED",
+        "NOT_FOUND",
+        "ALREADY_EXISTS",
+        "PERMISSION_DENIED",
+        "RESOURCE_EXHAUSTED",
+        "FAILED_PRECONDITION",
+        "ABORTED",
+        "OUT_OF_RANGE",
+        "UNIMPLEMENTED",
+        "INTERNAL",
+        "UNAVAILABLE",
+        "DATA_LOSS",
+        "UNAUTHENTICATED"
+    ]
+    var at u64 = 0
+    for name in names {
+        if at == code return text.Copy(name)
+        at += 1
+    }
+    "code " + format.U64(code)
+}
+
+// Tells what an error below means for a call.
+fn statusOf(error http2.Error) Status {
+    const words = http2.Reason(error)
+    match error {
+        Reset(code): Fail(codeOfReset(code), words)
+        Invalid(reason): Fail(Internal(), words)
+        Damaged(reason): Fail(Internal(), words)
+        TooLarge: Fail(ResourceExhausted(), words)
+        _: Fail(Unavailable(), words)
+    }
+}
+
+fn codeOfReset(code u64) u64 {
+    if code == 7 return Unavailable()
+    if code == 8 return Cancelled()
+    if code == 11 return ResourceExhausted()
+    if code == 12 return PermissionDenied()
+    Internal()
+}
+
+// Tells what an answer without a status means. Such answers come from programs
+// between the client and the server.
+fn codeOfAnswer(status u64) u64 {
+    if status == 400 return Internal()
+    if status == 401 return Unauthenticated()
+    if status == 403 return PermissionDenied()
+    if status == 404 return Unimplemented()
+    if status == 429 || (status >= 502 && status <= 504) return Unavailable()
+    Unknown()
+}
+
+// Writes words so that they fit into a header.
+fn escaped(words String) String {
+    const digits = octets.FromText("0123456789ABCDEF")
+    const from = octets.FromText(words)
+    var out = octets.New()
+    var at usize = 0
+    while at < from.Len() {
+        const code = from.At(at)
+        const isPlain = code >= 32 && code < 127 && code != 37
+        if isPlain {
+            out.Push(code)
+        }
+        if !isPlain {
+            out.Push(37)
+            out.Push(digits.At(usize.From(code / 16)))
+            out.Push(digits.At(usize.From(code & 15)))
+        }
+        at += 1
+    }
+    wordsOf(out)
+}
+
+// Reads what `escaped` has written. What is not right stays as it is.
+fn unescaped(words String) String {
+    const from = octets.FromText(words)
+    var out = octets.New()
+    var at usize = 0
+    while at < from.Len() {
+        const code = from.At(at)
+        at += 1
+        const value = hexAt(from, at)
+        if code == 37 && value < 256 {
+            out.Push(value)
+            at += 2
+            continue
+        }
+        out.Push(code)
+    }
+    wordsOf(out)
+}
+
+// Reads two digits, or returns 256.
+fn hexAt(from octets.Octets, at usize) u64 {
+    if at + 2 > from.Len() return 256
+    const high = digitOf(from.At(at))
+    const low = digitOf(from.At(at + 1))
+    if high > 15 || low > 15 return 256
+    high * 16 + low
+}
+
+fn digitOf(code u64) u64 {
+    if code >= 48 && code <= 57 return code - 48
+    const letter = code | 32
+    if letter >= 97 && letter <= 102 return letter - 87
+    16
+}
+
+fn wordsOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return ""
+    }
+    out
+}
+
+// Adds bytes to the metadata of a call. The name must end with `-bin`.
+fn AddBinary(&into fetch.Headers, name String, value octets.Octets) void {
+    const written = bytes.EncodeBase64(value.Bytes()) else {
+        return
+    }
+    const data = octets.FromText(written)
+    var end = data.Len()
+    while end > 0 && data.At(end - 1) == 61 {
+        end -= 1
+    }
+    into.Add(name, wordsOf(data.Part(0, end)))
+}
+
+// Returns bytes from the metadata of a call, or nothing when there are none
+// with this name.
+fn BinaryAt(from fetch.Headers, name String) Option<octets.Octets> {
+    const words = from.At(name) else {
+        return .None
+    }
+    var data = octets.FromText(words)
+    while data.Len() % 4 != 0 {
+        data.Push(61)
+    }
+    const read = bytes.DecodeBase64(wordsOf(data)) else {
+        return .None
+    }
+    .Some(octets.FromBytes(read))
+}
